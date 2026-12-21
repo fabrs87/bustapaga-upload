@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://ezhpywtbkspiakzqgtyf.supabase.co; form-action 'none'; base-uri 'none'">
+<title>Deposito buste</title>
+<style>
+  :root {
+    --ink: #1d232b; --muted: #5d6773; --line: #d5dae0; --bg: #f4f5f2;
+    --card: #ffffff; --accent: #1f5f8b; --ok: #2d6a3e; --err: #a3332b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    background: var(--bg); color: var(--ink);
+    font: 16px/1.5 -apple-system, "Segoe UI", system-ui, sans-serif;
+  }
+  main {
+    width: min(440px, calc(100vw - 32px)); background: var(--card);
+    border: 1px solid var(--line); border-radius: 10px; padding: 28px;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 14px; margin: 0 0 22px; }
+  label { display: block; font-size: 14px; margin: 14px 0 4px; }
+  input[type=email], input[type=password] {
+    width: 100%; padding: 9px 11px; font: inherit;
+    border: 1px solid var(--line); border-radius: 6px;
+  }
+  button {
+    font: inherit; padding: 9px 16px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--accent); background: var(--accent); color: #fff;
+  }
+  button.link { background: none; border: none; color: var(--accent); padding: 0; }
+  button:disabled { opacity: .5; cursor: default; }
+  #login button { margin-top: 18px; width: 100%; }
+  .drop {
+    display: block; border: 2px dashed var(--line); border-radius: 8px;
+    padding: 30px 16px; text-align: center; color: var(--muted); cursor: pointer;
+  }
+  .drop.over { border-color: var(--accent); color: var(--accent); }
+  .drop strong { color: var(--ink); }
+  .row { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 18px; }
+  ul { list-style: none; padding: 0; margin: 18px 0 0; }
+  li { font-size: 14px; padding: 8px 0; border-top: 1px solid var(--line); }
+  li .name { word-break: break-all; }
+  li .st { display: block; color: var(--muted); }
+  li.ok .st { color: var(--ok); }
+  li.err .st { color: var(--err); }
+  .msg { font-size: 14px; color: var(--err); min-height: 21px; margin: 10px 0 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Deposito buste paga</h1>
+  <p class="sub">I file vanno al Mac personale e spariscono da qui appena scaricati.</p>
+
+  <form id="login" autocomplete="on">
+    <label for="email">Email</label>
+    <input id="email" type="email" autocomplete="username" required>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button type="submit">Entra</button>
+    <p class="msg" id="login-msg" role="alert"></p>
+  </form>
+
+  <section id="upload" hidden>
+    <div class="row">
+      <span class="sub" style="margin:0">Collegato</span>
+      <button class="link" id="logout" type="button">Esci</button>
+    </div>
+    <label class="drop" id="drop" for="files">
+      <strong>Trascina qui i PDF</strong><br>oppure clicca per sceglierli
+      <input id="files" type="file" accept="application/pdf,.pdf" multiple hidden>
+    </label>
+    <ul id="list" aria-live="polite"></ul>
+  </section>
+</main>
+
+<script>
+"use strict";
+const SUPABASE_URL = "https://ezhpywtbkspiakzqgtyf.supabase.co";
+const SUPABASE_ANON_KEY = "sb_publishable_Sv-q-UhlBjElvwycQVPfZA_jCV9Z6bO";
+const BUCKET = "payslips";
+const SESSION_KEY = "deposito-buste";
+
+// Nome sicuro per lo storage: niente percorsi, accenti o caratteri strani.
+function safeName(name) {
+  let base = String(name).split(/[\\/]/).pop();
+  base = base.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  base = base.replace(/\.pdf$/i, "").replace(/[^A-Za-z0-9._-]+/g, "_")
+             .replace(/^[._]+|[._]+$/g, "");
+  return (base || "busta") + ".pdf";
+}
+
+// Prefisso 20261221-093000_ che il Mac toglie quando salva il file.
+function stamp(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-` +
+         `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function objectPath(userId, fileName, date) {
+  return `${userId}/${stamp(date)}_${safeName(fileName)}`;
+}
+
+function loadSession() {
+  try {
+    const s = JSON.parse(sessionStorage.getItem(SESSION_KEY));
+    if (s && s.token && s.userId && s.expiresAt > Date.now() / 1000 + 30) return s;
+  } catch (e) { /* sessione illeggibile: si rifà il login */ }
+  sessionStorage.removeItem(SESSION_KEY);
+  return null;
+}
+
+async function errorText(resp) {
+  try {
+    const j = await resp.json();
+    return j.error_description || j.msg || j.message || j.error || `HTTP ${resp.status}`;
+  } catch (e) { return `HTTP ${resp.status}`; }
+}
+
+async function signIn(email, password) {
+  const resp = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+    method: "POST",
+    headers: { "apikey": SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!resp.ok) {
+    if (resp.status === 400) throw new Error("Email o password non corretti.");
+    throw new Error(await errorText(resp));
+  }
+  const j = await resp.json();
+  return { token: j.access_token, userId: j.user.id,
+           expiresAt: j.expires_at || Math.floor(Date.now() / 1000) + (j.expires_in || 3600) };
+}
+
+async function isPdf(file) {
+  const head = new Uint8Array(await file.slice(0, 5).arrayBuffer());
+  return String.fromCharCode(...head) === "%PDF-";
+}
+
+async function uploadOne(session, file) {
+  if (!(await isPdf(file))) throw new Error("non è un PDF");
+  const path = objectPath(session.userId, file.name, new Date());
+  const url = `${SUPABASE_URL}/storage/v1/object/${BUCKET}/` +
+              path.split("/").map(encodeURIComponent).join("/");
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "apikey": SUPABASE_ANON_KEY, "Authorization": `Bearer ${session.token}`,
+               "Content-Type": "application/pdf", "x-upsert": "false" },
+    body: file,
+  });
+  if (resp.status === 401 || resp.status === 403) {
+    const e = new Error("sessione scaduta, rientra e riprova"); e.expired = true; throw e;
+  }
+  if (!resp.ok) throw new Error(await errorText(resp));
+}
+
+// ---- interfaccia ----
+const $ = (id) => document.getElementById(id);
+let session = null;
+
+function show() {
+  session = loadSession();
+  $("login").hidden = !!session;
+  $("upload").hidden = !session;
+  if (!session) $("email").focus();
+}
+
+$("login").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const btn = ev.submitter || $("login").querySelector("button");
+  btn.disabled = true; $("login-msg").textContent = "";
+  try {
+    const s = await signIn($("email").value.trim(), $("password").value);
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(s));
+    $("password").value = "";
+    show();
+  } catch (e) {
+    $("login-msg").textContent = e.message === "Failed to fetch"
+      ? "Servizio non raggiungibile da questa rete." : e.message;
+  } finally { btn.disabled = false; }
+});
+
+$("logout").addEventListener("click", () => {
+  if (session) {
+    fetch(`${SUPABASE_URL}/auth/v1/logout`, { method: "POST",
+      headers: { "apikey": SUPABASE_ANON_KEY, "Authorization": `Bearer ${session.token}` } })
+      .catch(() => {});
+  }
+  sessionStorage.removeItem(SESSION_KEY);
+  $("list").replaceChildren();
+  show();
+});
+
+async function handle(files) {
+  for (const file of files) {
+    const li = document.createElement("li");
+    const name = document.createElement("span"); name.className = "name"; name.textContent = file.name;
+    const st = document.createElement("span"); st.className = "st"; st.textContent = "Caricamento…";
+    li.append(name, st); $("list").prepend(li);
+    session = loadSession();
+    if (!session) { li.className = "err"; st.textContent = "Sessione scaduta: rientra e riprova."; show(); return; }
+    try {
+      await uploadOne(session, file);
+      li.className = "ok"; st.textContent = "Caricato: pronto per il Mac";
+    } catch (e) {
+      li.className = "err"; st.textContent = `Non caricato: ${e.message}`;
+      if (e.expired) { sessionStorage.removeItem(SESSION_KEY); show(); return; }
+    }
+  }
+}
+
+$("files").addEventListener("change", (ev) => { handle([...ev.target.files]); ev.target.value = ""; });
+const drop = $("drop");
+["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (ev) => {
+  ev.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach((t) => drop.addEventListener(t, () => drop.classList.remove("over")));
+drop.addEventListener("drop", (ev) => { ev.preventDefault(); handle([...ev.dataTransfer.files]); });
+window.addEventListener("dragover", (ev) => ev.preventDefault());
+window.addEventListener("drop", (ev) => ev.preventDefault());
+
+show();
+</script>
+</body>
+</html>
