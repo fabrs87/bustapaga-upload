@@ -51,12 +51,24 @@
   li.ok .st { color: var(--ok); }
   li.err .st { color: var(--err); }
   .msg { font-size: 14px; color: var(--err); min-height: 21px; margin: 10px 0 0; }
+  .mode { display: flex; gap: 0; margin-bottom: 14px; }
+  .mode label { margin: 0; flex: 1; }
+  .mode input { position: absolute; opacity: 0; }
+  .mode span {
+    display: block; text-align: center; padding: 7px 10px; font-size: 14px;
+    border: 1px solid var(--line); cursor: pointer; color: var(--muted);
+  }
+  .mode label:first-child span { border-radius: 6px 0 0 6px; }
+  .mode label:last-child span { border-radius: 0 6px 6px 0; border-left: none; }
+  .mode input:checked + span { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .mode input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .hint { font-size: 13px; color: var(--muted); margin: 8px 0 0; }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <main>
-  <h1>Deposito buste paga</h1>
+  <h1>Deposito</h1>
   <p class="sub">I file vanno al Mac personale e spariscono da qui appena scaricati.</p>
 
   <form id="login" autocomplete="on">
@@ -73,10 +85,15 @@
       <span class="sub" style="margin:0">Collegato</span>
       <button class="link" id="logout" type="button">Esci</button>
     </div>
+    <div class="mode" role="radiogroup" aria-label="Cosa carichi">
+      <label><input type="radio" name="mode" value="payslips" checked><span>Buste paga</span></label>
+      <label><input type="radio" name="mode" value="files"><span>Altri file</span></label>
+    </div>
     <label class="drop" id="drop" for="files">
-      <strong>Trascina qui i PDF</strong><br>oppure clicca per sceglierli
+      <strong id="drop-title">Trascina qui i PDF</strong><br>oppure clicca per sceglierli
       <input id="files" type="file" accept="application/pdf,.pdf" multiple hidden>
     </label>
+    <p class="hint" id="hint">Le buste vanno nell'app di controllo.</p>
     <ul id="list" aria-live="polite"></ul>
   </section>
 </main>
@@ -87,14 +104,27 @@ const SUPABASE_URL = "https://ezhpywtbkspiakzqgtyf.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_Sv-q-UhlBjElvwycQVPfZA_jCV9Z6bO";
 const BUCKET = "payslips";
 const SESSION_KEY = "deposito-buste";
+const FILES_FOLDER = "files";             // il Mac li mette in ~/Downloads
+const MAX_BYTES = 50 * 1024 * 1024;       // limite per file di Supabase Free
 
 // Nome sicuro per lo storage: niente percorsi, accenti o caratteri strani.
+function cleanPart(text) {
+  return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+             .replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+|[._]+$/g, "");
+}
+
 function safeName(name) {
-  let base = String(name).split(/[\\/]/).pop();
-  base = base.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-  base = base.replace(/\.pdf$/i, "").replace(/[^A-Za-z0-9._-]+/g, "_")
-             .replace(/^[._]+|[._]+$/g, "");
-  return (base || "busta") + ".pdf";
+  const base = String(name).split(/[\\/]/).pop().replace(/\.pdf$/i, "");
+  return (cleanPart(base) || "busta") + ".pdf";
+}
+
+// Per gli altri file si tiene l'estensione originale (.zip, .docx…).
+function safeFileName(name) {
+  const last = String(name).split(/[\\/]/).pop();
+  const dot = last.lastIndexOf(".");
+  const stem = cleanPart(dot > 0 ? last.slice(0, dot) : last) || "file";
+  const ext = dot > 0 ? cleanPart(last.slice(dot + 1)).replace(/\./g, "") : "";
+  return ext ? `${stem}.${ext}` : stem;
 }
 
 // Prefisso 20261221-093000_ che il Mac toglie quando salva il file.
@@ -104,8 +134,10 @@ function stamp(d) {
          `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
-function objectPath(userId, fileName, date) {
-  return `${userId}/${stamp(date)}_${safeName(fileName)}`;
+function objectPath(userId, fileName, date, mode) {
+  return mode === "files"
+    ? `${userId}/${FILES_FOLDER}/${stamp(date)}_${safeFileName(fileName)}`
+    : `${userId}/${stamp(date)}_${safeName(fileName)}`;
 }
 
 function loadSession() {
@@ -144,15 +176,19 @@ async function isPdf(file) {
   return String.fromCharCode(...head) === "%PDF-";
 }
 
-async function uploadOne(session, file) {
-  if (!(await isPdf(file))) throw new Error("non è un PDF");
-  const path = objectPath(session.userId, file.name, new Date());
+async function uploadOne(session, file, mode) {
+  if (file.size > MAX_BYTES) throw new Error("supera i 50 MB consentiti");
+  if (mode !== "files" && !(await isPdf(file)))
+    throw new Error("non è un PDF (per zip e altri documenti scegli \u201cAltri file\u201d)");
+  const path = objectPath(session.userId, file.name, new Date(), mode);
   const url = `${SUPABASE_URL}/storage/v1/object/${BUCKET}/` +
               path.split("/").map(encodeURIComponent).join("/");
   const resp = await fetch(url, {
     method: "POST",
     headers: { "apikey": SUPABASE_ANON_KEY, "Authorization": `Bearer ${session.token}`,
-               "Content-Type": "application/pdf", "x-upsert": "false" },
+               "Content-Type": mode === "files"
+                 ? (file.type || "application/octet-stream") : "application/pdf",
+               "x-upsert": "false" },
     body: file,
   });
   if (resp.status === 401 || resp.status === 403) {
@@ -164,6 +200,20 @@ async function uploadOne(session, file) {
 // ---- interfaccia ----
 const $ = (id) => document.getElementById(id);
 let session = null;
+
+function currentMode() {
+  return document.querySelector('input[name="mode"]:checked').value;
+}
+
+function showMode() {
+  const files = currentMode() === "files";
+  $("drop-title").textContent = files ? "Trascina qui i file" : "Trascina qui i PDF";
+  $("files").accept = files ? "" : "application/pdf,.pdf";
+  $("hint").textContent = files
+    ? "Zip, documenti, qualsiasi file fino a 50 MB: sul Mac finiscono in Download."
+    : "Le buste vanno nell'app di controllo.";
+}
+document.querySelectorAll('input[name="mode"]').forEach((r) => r.addEventListener("change", showMode));
 
 function show() {
   session = loadSession();
@@ -199,6 +249,7 @@ $("logout").addEventListener("click", () => {
 });
 
 async function handle(files) {
+  const mode = currentMode();
   for (const file of files) {
     const li = document.createElement("li");
     const name = document.createElement("span"); name.className = "name"; name.textContent = file.name;
@@ -207,8 +258,10 @@ async function handle(files) {
     session = loadSession();
     if (!session) { li.className = "err"; st.textContent = "Sessione scaduta: rientra e riprova."; show(); return; }
     try {
-      await uploadOne(session, file);
-      li.className = "ok"; st.textContent = "Caricato: pronto per il Mac";
+      await uploadOne(session, file, mode);
+      li.className = "ok";
+      st.textContent = mode === "files" ? "Caricato: arriverà in Download sul Mac"
+                                        : "Caricato: pronto per il Mac";
     } catch (e) {
       li.className = "err"; st.textContent = `Non caricato: ${e.message}`;
       if (e.expired) { sessionStorage.removeItem(SESSION_KEY); show(); return; }
@@ -225,6 +278,7 @@ drop.addEventListener("drop", (ev) => { ev.preventDefault(); handle([...ev.dataT
 window.addEventListener("dragover", (ev) => ev.preventDefault());
 window.addEventListener("drop", (ev) => ev.preventDefault());
 
+showMode();
 show();
 </script>
 </body>
